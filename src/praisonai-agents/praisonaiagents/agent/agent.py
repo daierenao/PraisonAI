@@ -755,7 +755,16 @@ class Agent(TurnModelMixin, GoalLoopMixin, SteeringMixin, SandboxMixin, SkillRev
                 failover_manager = getattr(self, "_failover_manager", None)
                 if failover_manager is not None:
                     params["failover_manager"] = failover_manager
-                if getattr(getattr(self, "execution", None), "proactive_compaction", False):
+                _exec_cfg = getattr(self, "execution", None)
+                _proactive_cfg = getattr(_exec_cfg, "proactive_compaction", False) if _exec_cfg is not None else False
+                if (
+                    _exec_cfg is not None
+                    and getattr(_exec_cfg, "context_compaction", False)
+                    and (
+                        _proactive_cfg is True
+                        or (bool(_proactive_cfg) and getattr(_proactive_cfg, "proactive_precompute", False))
+                    )
+                ):
                     params.setdefault("cache_aware_compaction", True)
                 self._llm_instance = LLM(**params)
             except ImportError as e:
@@ -2785,7 +2794,6 @@ Your Role: {self.role}
             elif k == "_in_skill_review":
                 object.__setattr__(result, k, False)  # the copy runs no review yet
             elif k in ("_active_turn_token", "_turns_in_flight",
-                       "_budget_compactor", "_budget_compactor_key",
                        "_explicit_compactor", "_explicit_compactor_key"):
                 # A clone starts outside the source agent's running turn and
                 # rebuilds transient compaction/precompute state lazily.
@@ -2884,8 +2892,6 @@ Your Role: {self.role}
         for attr in (
             "_turn_lock",
             "_turn_loop_locks",
-            "_budget_compactor",
-            "_budget_compactor_key",
             "_explicit_compactor",
             "_explicit_compactor_key",
         ):

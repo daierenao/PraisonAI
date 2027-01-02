@@ -1321,7 +1321,7 @@ Respond with ONLY a valid JSON tool call in this format:
         self._loop_compactor = None  # Lazily created on first in-loop management call
         self._loop_compactor_model = None  # Model the cached compactor was built for
         self._loop_managed_tokens = {}  # Per-conversation token count after the last in-loop clear/compact pass
-        self._loop_cache_activity = {}  # Per-(conversation, model) prompt-cache timestamp when cache-aware
+        self._loop_cache_activity = {}  # Per-(conversation, model) prompt-cache timestamp when opted in
         self._active_loop_conv_key_var: contextvars.ContextVar[Optional[int]] = (
             contextvars.ContextVar("praison_llm_loop_conv_key", default=None)
         )
@@ -4466,72 +4466,58 @@ Respond with ONLY a valid JSON tool call in this format:
             clear_at = int(budget * compactor.config.clear_threshold_pct)
             compact_at = int(budget * compactor.config.compact_threshold_pct)
             tokens = compactor.count_total_tokens(messages)
+            conv_key = self._loop_conversation_key(messages)
+            cache_aware = bool(getattr(self, "_cache_aware_compaction", False))
+            output_cap = 0
+            conv_var = None
+            cache_activity = None
+
+            if cache_aware:
+                conv_var = getattr(self, "_active_loop_conv_key_var", None)
+                if conv_var is not None:
+                    conv_var.set(conv_key)
+                output_cap = int(getattr(self, "max_tokens", 0) or 0)
+                hard_ceiling = int(budget * 0.95)
+                if output_cap > 0:
+                    reserved_limit = min(hard_ceiling, max(1, budget - output_cap))
+                    clear_at = min(clear_at, reserved_limit)
+                    compact_at = min(compact_at, reserved_limit)
+                    hard_compact_at = reserved_limit
+                else:
+                    hard_compact_at = min(hard_ceiling, max(compact_at, int(budget * 0.90)))
+
+            if tokens < clear_at:
+                return messages
+
+            if cache_aware:
+                cache_activity = getattr(self, "_loop_cache_activity", None)
+                cache_ts = (
+                    cache_activity.get((conv_key, self.model))
+                    if isinstance(cache_activity, dict)
+                    else None
+                )
+                ttl = compactor.config.prompt_cache_ttl_seconds
+                cache_fresh = (
+                    cache_ts is not None
+                    and ttl > 0.0
+                    and (ttl - max(0.0, time.monotonic() - cache_ts))
+                    > compactor.config.cache_margin_seconds
+                )
+                if cache_fresh and tokens < hard_compact_at:
+                    return messages
+
+            # Hysteresis: every pass rewrites the message prefix and so busts the
+            # provider prompt cache. Below the summarise threshold, wait until the
+            # context has grown by a reserve band since the last pass, so old tool
+            # results are cleared in batches instead of one per iteration.
+            # The baseline is kept per conversation (keyed by its stable head) so
+            # interleaved tool loops sharing this LLM don't reset each other's band.
             managed = getattr(self, "_loop_managed_tokens", None)
             if not isinstance(managed, dict):
                 managed = self._loop_managed_tokens = {}
-            conv_key = self._loop_conversation_key(messages)
-            reserve = int(budget * self._LOOP_CLEAR_RESERVE_PCT)
-            cache_aware = bool(getattr(self, "_cache_aware_compaction", False))
-
-            if not cache_aware:
-                # Default path: preserve existing thresholds and hysteresis untouched.
-                if tokens < clear_at:
-                    return messages
-                last = managed.get(conv_key)
-                if tokens < compact_at and last is not None and last <= tokens < last + reserve:
-                    return messages
-                messages = compactor.clear_tool_results(
-                    messages,
-                    keep_recent=compactor.config.keep_recent_tool_results,
-                )
-                if compactor.count_total_tokens(messages) >= compact_at:
-                    messages, _ = compactor.compact(messages)
-                if len(managed) >= 64:  # bound memory for long-lived shared LLMs
-                    managed.clear()
-                managed[self._loop_conversation_key(messages)] = compactor.count_total_tokens(messages)
-                return messages
-
-            # Opt-in cache-aware in-loop compaction: bind conversation key for
-            # _collect_token_metrics and respect any reserved output token cap
-            # BEFORE early returns so input + max_tokens cannot exceed budget.
-            conv_var = getattr(self, "_active_loop_conv_key_var", None)
-            if conv_var is not None:
-                conv_var.set(conv_key)
-            cache_activity = getattr(self, "_loop_cache_activity", None)
-            cache_ts = (
-                cache_activity.get((conv_key, self.model))
-                if isinstance(cache_activity, dict)
-                else None
-            )
-            if cache_ts is not None:
-                compactor.note_cache_activity(now=cache_ts)
-            else:
-                compactor.clear_cache_activity()
-
-            output_cap = int(getattr(self, "max_tokens", 0) or 0)
-            hard_ceiling = int(budget * 0.95)
-            if output_cap > 0:
-                reserved_limit = min(hard_ceiling, max(1, budget - output_cap))
-                effective_clear_at = min(clear_at, reserved_limit)
-                effective_compact_at = min(compact_at, reserved_limit)
-                hard_compact_at = reserved_limit
-            else:
-                effective_clear_at = clear_at
-                effective_compact_at = compact_at
-                hard_compact_at = min(hard_ceiling, max(compact_at, int(budget * 0.90)))
-
-            if tokens < effective_clear_at:
-                return messages
-
-            if compactor.is_prompt_cache_fresh() and tokens < hard_compact_at:
-                return messages
-
             last = managed.get(conv_key)
-            if (
-                tokens < effective_compact_at
-                and last is not None
-                and last <= tokens < last + reserve
-            ):
+            reserve = int(budget * self._LOOP_CLEAR_RESERVE_PCT)
+            if tokens < compact_at and last is not None and last <= tokens < last + reserve:
                 return messages
 
             # Tier 1: clear re-fetchable tool results
@@ -4540,21 +4526,21 @@ Respond with ONLY a valid JSON tool call in this format:
                 keep_recent=compactor.config.keep_recent_tool_results,
             )
 
-            # Tier 2: summarise dialogue when still above the effective ceiling
-            if compactor.count_total_tokens(messages) >= effective_compact_at:
-                compact_cap = max(1, effective_compact_at - 1) if output_cap > 0 else effective_compact_at
-                if compactor.max_tokens != compact_cap:
-                    compactor.max_tokens = compact_cap
-                    compactor.config.max_tokens = compact_cap
-                    compactor.target_tokens = min(
-                        int(budget * 0.6), max(1, int(compact_cap * 0.75))
-                    )
-                    compactor.config.target_tokens = compactor.target_tokens
+            # Tier 2: summarise dialogue when still above the high threshold
+            if compactor.count_total_tokens(messages) >= compact_at:
+                if cache_aware and output_cap > 0:
+                    compact_cap = max(1, compact_at - 1)
+                    if compactor.max_tokens != compact_cap:
+                        compactor.max_tokens = compact_cap
+                        compactor.config.max_tokens = compact_cap
+                        compactor.target_tokens = min(
+                            int(budget * 0.6), max(1, int(compact_cap * 0.75))
+                        )
+                        compactor.config.target_tokens = compactor.target_tokens
                 messages, _ = compactor.compact(messages)
 
             if isinstance(cache_activity, dict):
                 cache_activity.pop((conv_key, self.model), None)
-            compactor.clear_cache_activity()
             if len(managed) >= 64:  # bound memory for long-lived shared LLMs
                 managed.clear()
             new_conv_key = self._loop_conversation_key(messages)

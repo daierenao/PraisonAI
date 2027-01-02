@@ -993,8 +993,10 @@ class ExecutionConfig:
     compaction_strategy: Optional["CompactionStrategy"] = None
 
     # Proactive, cache-aware background compaction (Issue #9104).
-    # Opt-in (False by default) to preserve existing compaction thresholds and
-    # avoid background summarization calls unless explicitly requested.
+    # Opt-in (False by default) and requires ``context_compaction=True`` (or a
+    # ContextCompactionPolicy). Set True or pass a ``CompactionConfig`` with
+    # ``proactive_precompute=True`` to enable off-critical-path summary
+    # precomputation and cache-aware in-loop compaction.
     proactive_compaction: Union[bool, "CompactionConfig"] = False
 
     # Token budget guard — hard dollar limit per agent run.
